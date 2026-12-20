@@ -1,0 +1,153 @@
+{
+  "description": "Copies only the orders that changed since the last successful run.",
+  "concurrency": 1,
+  "activities": [
+    {
+      "name": "GetWatermarks",
+      "type": "Lookup",
+      "policy": {
+        "timeout": "0.00:10:00",
+        "retry": 3,
+        "retryIntervalInSeconds": 60
+      },
+      "typeProperties": {
+        "source": {
+          "type": "AzureSqlSource",
+          "sqlReaderQuery": "SELECT w.last_watermark AS old_watermark, b.new_watermark,\n  (SELECT COUNT_BIG(*) FROM dbo.orders AS o\n   WHERE o.row_version > CONVERT(binary(8), w.last_watermark)\n     AND o.row_version <= CONVERT(binary(8), b.new_watermark)) AS pending\nFROM etl.watermark AS w\nCROSS JOIN (SELECT CONVERT(bigint, MIN_ACTIVE_ROWVERSION()) - 1 AS new_watermark) AS b\nWHERE w.table_name = 'dbo.orders'",
+          "queryTimeout": "00:02:00"
+        },
+        "dataset": {
+          "referenceName": "ds_sql",
+          "type": "DatasetReference"
+        },
+        "firstRowOnly": true
+      }
+    },
+    {
+      "name": "IfAnythingChanged",
+      "type": "IfCondition",
+      "dependsOn": [
+        {
+          "activity": "GetWatermarks",
+          "dependencyConditions": [
+            "Succeeded"
+          ]
+        }
+      ],
+      "typeProperties": {
+        "expression": {
+          "value": "@greater(int(activity('GetWatermarks').output.firstRow.pending), 0)",
+          "type": "Expression"
+        },
+        "ifTrueActivities": [
+          {
+            "name": "CopyChangedRows",
+            "type": "Copy",
+            "policy": {
+              "timeout": "0.00:30:00",
+              "retry": 2,
+              "retryIntervalInSeconds": 30
+            },
+            "typeProperties": {
+              "source": {
+                "type": "AzureSqlSource",
+                "sqlReaderQuery": {
+                  "value": "@concat('SELECT order_id, customer, status, quantity, unit_price, modified_at, CONVERT(bigint, row_version) AS row_version FROM dbo.orders WHERE row_version > CONVERT(binary(8), CONVERT(bigint, ', string(activity('GetWatermarks').output.firstRow.old_watermark), ')) AND row_version <= CONVERT(binary(8), CONVERT(bigint, ', string(activity('GetWatermarks').output.firstRow.new_watermark), '))')",
+                  "type": "Expression"
+                },
+                "queryTimeout": "00:10:00"
+              },
+              "sink": {
+                "type": "ParquetSink",
+                "storeSettings": {
+                  "type": "AzureBlobFSWriteSettings"
+                },
+                "formatSettings": {
+                  "type": "ParquetWriteSettings"
+                }
+              },
+              "enableStaging": false,
+              "dataIntegrationUnits": 2
+            },
+            "inputs": [
+              {
+                "referenceName": "ds_sql",
+                "type": "DatasetReference"
+              }
+            ],
+            "outputs": [
+              {
+                "referenceName": "ds_lake_parquet",
+                "type": "DatasetReference",
+                "parameters": {
+                  "file": {
+                    "value": "@concat('from_', string(activity('GetWatermarks').output.firstRow.old_watermark), '.parquet')",
+                    "type": "Expression"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "name": "MoveWatermark",
+            "type": "SqlServerStoredProcedure",
+            "dependsOn": [
+              {
+                "activity": "CopyChangedRows",
+                "dependencyConditions": [
+                  "Succeeded"
+                ]
+              }
+            ],
+            "policy": {
+              "timeout": "0.00:05:00",
+              "retry": 0,
+              "retryIntervalInSeconds": 30
+            },
+            "linkedServiceName": {
+              "referenceName": "ls_sql",
+              "type": "LinkedServiceReference"
+            },
+            "typeProperties": {
+              "storedProcedureName": "etl.finish_load",
+              "storedProcedureParameters": {
+                "table_name": {
+                  "value": "dbo.orders",
+                  "type": "String"
+                },
+                "old_watermark": {
+                  "value": {
+                    "value": "@activity('GetWatermarks').output.firstRow.old_watermark",
+                    "type": "Expression"
+                  },
+                  "type": "Int64"
+                },
+                "new_watermark": {
+                  "value": {
+                    "value": "@activity('GetWatermarks').output.firstRow.new_watermark",
+                    "type": "Expression"
+                  },
+                  "type": "Int64"
+                },
+                "rows_copied": {
+                  "value": {
+                    "value": "@activity('CopyChangedRows').output.rowsCopied",
+                    "type": "Expression"
+                  },
+                  "type": "Int64"
+                },
+                "run_id": {
+                  "value": {
+                    "value": "@pipeline().RunId",
+                    "type": "Expression"
+                  },
+                  "type": "String"
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
